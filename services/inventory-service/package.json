@@ -1,0 +1,18 @@
+{
+  "name": "@ordersys/inventory-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@ordersys/contracts": "1.0.0",
+    "@ordersys/platform": "1.0.0"
+  }
+}

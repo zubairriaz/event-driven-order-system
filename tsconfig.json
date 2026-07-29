@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/contracts" },
+    { "path": "packages/platform" },
+    { "path": "services/order-service" },
+    { "path": "services/inventory-service" },
+    { "path": "services/notification-service" },
+    { "path": "tools" }
+  ]
+}

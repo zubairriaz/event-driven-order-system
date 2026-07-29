@@ -1,0 +1,14 @@
+{
+  "name": "@ordersys/tools",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/dev.js",
+  "dependencies": {
+    "@ordersys/contracts": "1.0.0",
+    "@ordersys/inventory-service": "1.0.0",
+    "@ordersys/notification-service": "1.0.0",
+    "@ordersys/order-service": "1.0.0",
+    "@ordersys/platform": "1.0.0"
+  }
+}
