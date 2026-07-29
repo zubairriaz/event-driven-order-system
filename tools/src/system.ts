@@ -80,13 +80,16 @@ export async function buildSystem(options: SystemOptions = {}): Promise<System> 
 
   const settle = async (): Promise<void> => {
     // Draining once is not enough: relaying an event triggers handlers that
-    // enqueue further events. Loop until nothing new appears.
+    // enqueue further events. Loop until nothing new appears *and* the outbox
+    // is empty — a publish whose mark failed reports zero progress while still
+    // leaving work behind, so `published === 0` alone is not quiescence.
     for (let pass = 0; pass < 20; pass++) {
       const published = await relay.drainOnce();
       await broker.drain();
-      if (published === 0) return;
+      const stillPending = await outbox.pendingBatch(1);
+      if (published === 0 && stillPending.length === 0) return;
     }
-    throw new Error("system did not settle — probable event cycle");
+    throw new Error("system did not settle — probable event cycle or stuck outbox record");
   };
 
   return {

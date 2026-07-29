@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEvent } from "@ordersys/contracts";
+import {
+  InMemoryBroker,
+  InMemoryOutboxStore,
+  OutboxRelay,
+  createLogger,
+  type Logger,
+} from "@ordersys/platform";
 import { buildSystem } from "./system.js";
+
+const quietLogger: Logger = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  child: () => quietLogger,
+};
 
 /**
  * These tests assert the architectural properties the README claims — the
@@ -133,4 +147,55 @@ test("state and its event are written atomically to the outbox", async () => {
   assert.equal((await system.outbox.pendingBatch(10)).length, 0);
 
   await system.stop();
+});
+
+/**
+ * The relay's nastiest failure: `publish` succeeds but `markPublished` does not.
+ * The event is already on the bus, so the record must not be republished
+ * forever — it is retried a bounded number of times, then quarantined so it
+ * stops blocking everything queued behind it.
+ */
+test("a record that publishes but cannot be marked is quarantined, not republished forever", async () => {
+  const broker = new InMemoryBroker(quietLogger);
+  const store = new InMemoryOutboxStore();
+
+  let markFailures = 0;
+  store.markPublished = async (): Promise<void> => {
+    markFailures++;
+    throw new Error("simulated database failure during mark");
+  };
+
+  const relay = new OutboxRelay(store, broker, quietLogger, { maxMarkAttempts: 3 });
+
+  const delivered: string[] = [];
+  await broker.subscribe("probe", ["order.confirmed"], async (event) => {
+    delivered.push(event.id);
+  });
+
+  await store.enqueue(
+    createEvent({
+      type: "order.confirmed",
+      correlationId: crypto.randomUUID(),
+      payload: { orderId: crypto.randomUUID() },
+    }),
+  );
+
+  // Drain more times than the ceiling allows, as the interval timer would.
+  for (let tick = 0; tick < 10; tick++) {
+    await relay.drainOnce();
+    await broker.drain();
+  }
+
+  const quarantined = await store.quarantined();
+  assert.equal(quarantined.length, 1, "record should be quarantined");
+  assert.match(quarantined[0]?.quarantineReason ?? "", /mark failed 3x/);
+
+  // Bounded republishing: 3 attempts, not 10.
+  assert.equal(markFailures, 3);
+  assert.equal(delivered.length, 3, "must stop republishing once quarantined");
+
+  // And it no longer blocks the queue.
+  assert.equal((await store.pendingBatch(10)).length, 0);
+
+  await broker.close();
 });

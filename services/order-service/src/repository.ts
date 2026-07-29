@@ -35,34 +35,50 @@ export interface OrderTransaction {
  * `transact` maps to BEGIN/COMMIT and `emit` inserts into an `outbox` table in
  * that same transaction. Nothing above this file changes when you swap them.
  */
+/** Writes buffered inside one `transact` call, applied only if it completes. */
+class StagedWrites {
+  readonly orders = new Map<string, Order>();
+  readonly events: DomainEvent[] = [];
+}
+
 export class InMemoryOrderRepository implements OrderRepository {
   private readonly orders = new Map<string, Order>();
 
   constructor(private readonly outbox: OutboxStore) {}
 
   async transact<T>(work: (tx: OrderTransaction) => Promise<T>): Promise<T> {
-    // Staged writes: nothing is visible until the unit of work succeeds, so a
-    // thrown error leaves neither the order nor its event behind.
-    const stagedOrders = new Map<string, Order>();
-    const stagedEvents: DomainEvent[] = [];
+    const staged = new StagedWrites();
 
-    const tx: OrderTransaction = {
-      save: (order) => stagedOrders.set(order.id, structuredClone(order)),
-      get: (orderId) => {
-        const staged = stagedOrders.get(orderId);
-        if (staged) return structuredClone(staged);
-        const committed = this.orders.get(orderId);
-        return committed ? structuredClone(committed) : undefined;
-      },
-      emit: (event) => stagedEvents.push(event),
-    };
+    // If `work` throws, we never reach the commit below — so neither the order
+    // nor its event is left behind. That is the atomicity the outbox needs.
+    const result = await work(this.openTransaction(staged));
 
-    const result = await work(tx);
-
-    for (const [id, order] of stagedOrders) this.orders.set(id, order);
-    for (const event of stagedEvents) await this.outbox.enqueue(event);
+    this.commit(staged);
+    await this.enqueueEvents(staged);
 
     return result;
+  }
+
+  private openTransaction(staged: StagedWrites): OrderTransaction {
+    return {
+      save: (order) => staged.orders.set(order.id, structuredClone(order)),
+      emit: (event) => staged.events.push(event),
+      // Reads see this transaction's own uncommitted writes first, then
+      // committed state — otherwise a save followed by a get in the same unit
+      // of work would return stale data.
+      get: (orderId) => {
+        const order = staged.orders.get(orderId) ?? this.orders.get(orderId);
+        return order ? structuredClone(order) : undefined;
+      },
+    };
+  }
+
+  private commit(staged: StagedWrites): void {
+    for (const [id, order] of staged.orders) this.orders.set(id, order);
+  }
+
+  private async enqueueEvents(staged: StagedWrites): Promise<void> {
+    for (const event of staged.events) await this.outbox.enqueue(event);
   }
 
   async findById(orderId: string): Promise<Order | undefined> {

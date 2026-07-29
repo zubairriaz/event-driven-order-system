@@ -5,6 +5,7 @@ export {
   OutboxRelay,
   type OutboxStore,
   type OutboxRecord,
+  type OutboxRelayOptions,
 } from "./outbox.js";
 export {
   InMemoryProcessedEventStore,

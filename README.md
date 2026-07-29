@@ -70,6 +70,13 @@ await repository.transact(async (tx) => {
 
 There is no way to save an order without its event, because no method does only one.
 
+A relay then polls the outbox and publishes. It publishes *before* marking the record
+sent — so a crash in between republishes rather than loses. If the mark itself keeps
+failing, the record is retried a bounded number of times and then **quarantined**, so one
+un-markable row can't republish forever or block the queue behind it.
+
+Full reasoning and trade-offs: [ADR 0004](docs/adr/0004-transactional-outbox.md).
+
 ### 2. Idempotent consumers
 
 Every broker worth using delivers **at-least-once**. Duplicates are normal operation, not
