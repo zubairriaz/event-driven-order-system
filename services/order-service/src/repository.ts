@@ -11,82 +11,76 @@ export interface Order {
   cancellationReason?: string;
 }
 
+/** The three things you can do inside a transaction. */
+export interface OrderTransaction {
+  save(order: Order): void;
+  emit(event: DomainEvent): void;
+  get(orderId: string): Order | undefined;
+}
+
 export interface OrderRepository {
   /**
-   * Persist state changes and enqueue outbox events as one unit.
+   * Run a unit of work. Orders saved and events emitted inside it are written
+   * together, or not at all.
    *
-   * This signature is the whole point of the outbox pattern: a caller cannot
-   * save an order without its event, or emit an event without the order,
-   * because there is no API to do either separately.
+   * This is the only way to write, which is what makes the outbox pattern hold:
+   * there is no method that saves an order without its event, or emits an event
+   * without its order.
    */
   transact<T>(work: (tx: OrderTransaction) => Promise<T>): Promise<T>;
   findById(orderId: string): Promise<Order | undefined>;
   all(): Promise<Order[]>;
 }
 
-export interface OrderTransaction {
-  save(order: Order): void;
-  get(orderId: string): Order | undefined;
-  emit(event: DomainEvent): void;
-}
-
 /**
- * In-memory implementation. A Postgres adapter implements the same interface —
- * `transact` maps to BEGIN/COMMIT and `emit` inserts into an `outbox` table in
- * that same transaction. Nothing above this file changes when you swap them.
+ * In-memory implementation.
+ *
+ * A Postgres version implements the same interface: `transact` becomes
+ * BEGIN/COMMIT, and `emit` inserts into an `outbox` table inside that same
+ * transaction. No service code changes when you swap them.
  */
-/** Writes buffered inside one `transact` call, applied only if it completes. */
-class StagedWrites {
-  readonly orders = new Map<string, Order>();
-  readonly events: DomainEvent[] = [];
-}
-
 export class InMemoryOrderRepository implements OrderRepository {
   private readonly orders = new Map<string, Order>();
 
   constructor(private readonly outbox: OutboxStore) {}
 
   async transact<T>(work: (tx: OrderTransaction) => Promise<T>): Promise<T> {
-    const staged = new StagedWrites();
+    // Writes are collected here first and applied only at the end.
+    const newOrders = new Map<string, Order>();
+    const newEvents: DomainEvent[] = [];
 
-    // If `work` throws, we never reach the commit below — so neither the order
-    // nor its event is left behind. That is the atomicity the outbox needs.
-    const result = await work(this.openTransaction(staged));
+    const tx: OrderTransaction = {
+      save: (order) => void newOrders.set(order.id, clone(order)),
+      emit: (event) => void newEvents.push(event),
+      // Read your own writes first, then committed state — otherwise a save
+      // followed by a get in the same transaction would return stale data.
+      get: (orderId) => {
+        const order = newOrders.get(orderId) ?? this.orders.get(orderId);
+        return order ? clone(order) : undefined;
+      },
+    };
 
-    this.commit(staged);
-    await this.enqueueEvents(staged);
+    // If `work` throws, execution stops here and nothing below runs — so
+    // neither the orders nor their events are written.
+    const result = await work(tx);
+
+    for (const order of newOrders.values()) this.orders.set(order.id, order);
+    for (const event of newEvents) await this.outbox.enqueue(event);
 
     return result;
   }
 
-  private openTransaction(staged: StagedWrites): OrderTransaction {
-    return {
-      save: (order) => staged.orders.set(order.id, structuredClone(order)),
-      emit: (event) => staged.events.push(event),
-      // Reads see this transaction's own uncommitted writes first, then
-      // committed state — otherwise a save followed by a get in the same unit
-      // of work would return stale data.
-      get: (orderId) => {
-        const order = staged.orders.get(orderId) ?? this.orders.get(orderId);
-        return order ? structuredClone(order) : undefined;
-      },
-    };
-  }
-
-  private commit(staged: StagedWrites): void {
-    for (const [id, order] of staged.orders) this.orders.set(id, order);
-  }
-
-  private async enqueueEvents(staged: StagedWrites): Promise<void> {
-    for (const event of staged.events) await this.outbox.enqueue(event);
-  }
-
   async findById(orderId: string): Promise<Order | undefined> {
     const order = this.orders.get(orderId);
-    return order ? structuredClone(order) : undefined;
+    return order ? clone(order) : undefined;
   }
 
   async all(): Promise<Order[]> {
-    return [...this.orders.values()].map((order) => structuredClone(order));
+    return [...this.orders.values()].map(clone);
   }
+}
+
+/** Copy on the way in and out, so callers can never mutate stored state. */
+function clone(order: Order): Order {
+  return structuredClone(order);
 }
