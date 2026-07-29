@@ -13,13 +13,13 @@ import { NotificationService, RecordingNotificationSink } from "@ordersys/notifi
 /**
  * Composition root.
  *
- * Every service is constructed with interfaces, so this one file decides
+ * Every service is constructed from interfaces, so this one file decides
  * whether the system runs on in-memory adapters or real infrastructure. The
- * services themselves contain no wiring and no environment lookups.
+ * services themselves contain no wiring and read no environment variables.
  */
 export interface SystemOptions {
   initialStock?: Record<string, number>;
-  /** Quiet logs during tests. */
+  /** Suppress logs during tests. */
   silent?: boolean;
 }
 
@@ -30,10 +30,15 @@ export interface System {
   outbox: InMemoryOutboxStore;
   relay: OutboxRelay;
   notifications: RecordingNotificationSink;
-  /** Push the system to quiescence: drain the outbox, then in-flight handlers. */
+  /** Run until no work remains: drain the outbox, then in-flight handlers. */
   settle(): Promise<void>;
   stop(): Promise<void>;
 }
+
+const DEFAULT_STOCK = { "SKU-BLUE": 10, "SKU-RED": 1 };
+
+/** Enough passes to finish any real chain; beyond that something is looping. */
+const MAX_SETTLE_PASSES = 20;
 
 const silentLogger: Logger = {
   info: () => {},
@@ -43,27 +48,26 @@ const silentLogger: Logger = {
 };
 
 export async function buildSystem(options: SystemOptions = {}): Promise<System> {
-  const logger = options.silent ? silentLogger : createLogger("system");
+  const loggerFor = (name: string): Logger => (options.silent ? silentLogger : createLogger(name));
 
-  const broker = new InMemoryBroker(options.silent ? silentLogger : createLogger("broker"));
+  const broker = new InMemoryBroker(loggerFor("broker"));
   const outbox = new InMemoryOutboxStore();
   const processedEvents = new InMemoryProcessedEventStore();
-
   const orderRepository = new InMemoryOrderRepository(outbox);
-  const relay = new OutboxRelay(outbox, broker, logger);
+  const relay = new OutboxRelay(outbox, broker, loggerFor("outbox-relay"));
 
   const orders = new OrderService({
     repository: orderRepository,
     broker,
     processedEvents,
-    logger: options.silent ? silentLogger : createLogger("order-service"),
+    logger: loggerFor("order-service"),
   });
 
   const inventory = new InventoryService({
-    stock: new InMemoryStockStore(options.initialStock ?? { "SKU-BLUE": 10, "SKU-RED": 1 }),
+    stock: new InMemoryStockStore(options.initialStock ?? DEFAULT_STOCK),
     broker,
     processedEvents,
-    logger: options.silent ? silentLogger : createLogger("inventory-service"),
+    logger: loggerFor("inventory-service"),
   });
 
   const notifications = new RecordingNotificationSink();
@@ -71,24 +75,28 @@ export async function buildSystem(options: SystemOptions = {}): Promise<System> 
     sink: notifications,
     broker,
     processedEvents,
-    logger: options.silent ? silentLogger : createLogger("notification-service"),
+    logger: loggerFor("notification-service"),
   });
 
   await orders.start();
   await inventory.start();
   await notificationService.start();
 
+  /**
+   * One drain is not enough: relaying an event triggers handlers that emit
+   * further events. Loop until nothing was published *and* the outbox is empty
+   * — a publish whose mark failed reports zero progress while still leaving
+   * work behind, so a zero count alone does not mean quiescence.
+   */
   const settle = async (): Promise<void> => {
-    // Draining once is not enough: relaying an event triggers handlers that
-    // enqueue further events. Loop until nothing new appears *and* the outbox
-    // is empty — a publish whose mark failed reports zero progress while still
-    // leaving work behind, so `published === 0` alone is not quiescence.
-    for (let pass = 0; pass < 20; pass++) {
+    for (let pass = 0; pass < MAX_SETTLE_PASSES; pass++) {
       const published = await relay.drainOnce();
       await broker.drain();
-      const stillPending = await outbox.pendingBatch(1);
-      if (published === 0 && stillPending.length === 0) return;
+
+      const pending = await outbox.pendingBatch(1);
+      if (published === 0 && pending.length === 0) return;
     }
+
     throw new Error("system did not settle — probable event cycle or stuck outbox record");
   };
 

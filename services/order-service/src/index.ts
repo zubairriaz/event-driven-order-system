@@ -1,4 +1,4 @@
-import { createEvent, type OrderLine, type DomainEvent } from "@ordersys/contracts";
+import { createEvent, type DomainEvent, type OrderLine } from "@ordersys/contracts";
 import { idempotent, type Broker, type Logger, type ProcessedEventStore } from "@ordersys/platform";
 import type { Order, OrderRepository } from "./repository.js";
 
@@ -21,8 +21,10 @@ export interface OrderServiceDeps {
 }
 
 /**
- * Owns the order lifecycle. It never calls inventory directly — it states that
- * an order was placed and reacts to what inventory says back. See ADR 0002.
+ * Owns the order lifecycle: pending → confirmed | cancelled.
+ *
+ * It never calls inventory directly. It states that an order was placed, and
+ * reacts to whatever inventory says back.
  */
 export class OrderService {
   constructor(private readonly deps: OrderServiceDeps) {}
@@ -37,7 +39,7 @@ export class OrderService {
     );
   }
 
-  /** Accepts an order. Returns once it is durably recorded, not once it is confirmed. */
+  /** Accepts an order. Returns once it is durably recorded, not once confirmed. */
   async placeOrder(command: PlaceOrderCommand): Promise<Order> {
     const orderId = crypto.randomUUID();
     const correlationId = command.correlationId ?? crypto.randomUUID();
@@ -67,55 +69,53 @@ export class OrderService {
   private async handle(event: DomainEvent): Promise<void> {
     switch (event.type) {
       case "inventory.stock_reserved":
-        return this.confirm(event.payload.orderId, event.correlationId);
+        return this.settle(event.payload.orderId, event.correlationId, "confirmed");
       case "inventory.stock_rejected":
-        return this.cancel(event.payload.orderId, event.correlationId, event.payload.reason);
+        return this.settle(event.payload.orderId, event.correlationId, "cancelled", event.payload.reason);
       default:
-        // Subscribed to two types; anything else means the subscription and
+        // Subscribed to two types, so anything else means the subscription and
         // this switch have drifted apart.
         throw new Error(`order-service received unexpected event: ${event.type}`);
     }
   }
 
-  private async confirm(orderId: string, correlationId: string): Promise<void> {
-    await this.deps.repository.transact(async (tx) => {
-      const order = tx.get(orderId);
-      if (!order) throw new Error(`order not found: ${orderId}`);
-
-      // Terminal states are absorbing. A replayed reservation must not resurrect
-      // an order the customer already cancelled.
-      if (order.status !== "pending") {
-        this.deps.logger.warn("ignoring confirmation for non-pending order", {
-          orderId,
-          correlationId,
-          status: order.status,
-        });
-        return;
-      }
-
-      tx.save({ ...order, status: "confirmed" });
-      tx.emit(createEvent({ type: "order.confirmed", correlationId, payload: { orderId } }));
-      this.deps.logger.info("order confirmed", { orderId, correlationId });
-    });
-  }
-
-  private async cancel(orderId: string, correlationId: string, reason: string): Promise<void> {
+  /**
+   * Move a pending order to a terminal state and announce it.
+   *
+   * Terminal states are absorbing: a replayed reservation must not resurrect an
+   * order the customer already cancelled.
+   */
+  private async settle(
+    orderId: string,
+    correlationId: string,
+    status: "confirmed" | "cancelled",
+    reason?: string,
+  ): Promise<void> {
     await this.deps.repository.transact(async (tx) => {
       const order = tx.get(orderId);
       if (!order) throw new Error(`order not found: ${orderId}`);
 
       if (order.status !== "pending") {
-        this.deps.logger.warn("ignoring cancellation for non-pending order", {
+        this.deps.logger.warn("ignoring event for order that is already settled", {
           orderId,
           correlationId,
-          status: order.status,
+          currentStatus: order.status,
         });
         return;
       }
 
-      tx.save({ ...order, status: "cancelled", cancellationReason: reason });
-      tx.emit(createEvent({ type: "order.cancelled", correlationId, payload: { orderId, reason } }));
-      this.deps.logger.info("order cancelled", { orderId, correlationId, reason });
+      tx.save(reason ? { ...order, status, cancellationReason: reason } : { ...order, status });
+      tx.emit(
+        status === "confirmed"
+          ? createEvent({ type: "order.confirmed", correlationId, payload: { orderId } })
+          : createEvent({
+              type: "order.cancelled",
+              correlationId,
+              payload: { orderId, reason: reason ?? "unspecified" },
+            }),
+      );
+
+      this.deps.logger.info(`order ${status}`, { orderId, correlationId, reason });
     });
   }
 }

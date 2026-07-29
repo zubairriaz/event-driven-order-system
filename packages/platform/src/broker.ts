@@ -1,11 +1,12 @@
 import { parseDomainEvent, type DomainEvent, type EventType } from "@ordersys/contracts";
+import { errorMessage } from "./errors.js";
 import type { Logger } from "./logger.js";
 
 export type EventHandler = (event: DomainEvent) => Promise<void>;
 
 /**
  * The port every service talks to. Nothing above this interface knows whether
- * messages travel through memory, NATS, or SNS/SQS — see ADR 0003.
+ * messages travel through memory, NATS, or SNS/SQS.
  */
 export interface Broker {
   publish(event: DomainEvent): Promise<void>;
@@ -18,14 +19,6 @@ export interface RetryPolicy {
   baseDelayMs: number;
 }
 
-const DEFAULT_RETRY: RetryPolicy = { maxAttempts: 3, baseDelayMs: 25 };
-
-interface Subscription {
-  consumer: string;
-  types: ReadonlySet<EventType>;
-  handler: EventHandler;
-}
-
 export interface DeadLetter {
   event: DomainEvent;
   consumer: string;
@@ -33,14 +26,21 @@ export interface DeadLetter {
   attempts: number;
 }
 
+interface Subscription {
+  consumer: string;
+  types: ReadonlySet<EventType>;
+  handler: EventHandler;
+}
+
+const DEFAULT_RETRY: RetryPolicy = { maxAttempts: 3, baseDelayMs: 25 };
+
 /**
- * In-process broker. Real delivery semantics (per-consumer fan-out, bounded
- * retry with backoff, dead-lettering) without any infrastructure — so the
- * system runs and is testable with `npm run dev` and nothing installed.
+ * In-process broker with the delivery semantics of a real one: per-consumer
+ * fan-out, bounded retry with backoff, and dead-lettering — but no
+ * infrastructure, so `npm run dev` works with nothing installed.
  *
- * Delivery is at-least-once, exactly as the production brokers are: a handler
- * that throws is retried, so consumers must be idempotent regardless of which
- * adapter is wired in.
+ * Delivery is at-least-once, exactly like the production adapters. A handler
+ * that throws is retried, so consumers must be idempotent either way.
  */
 export class InMemoryBroker implements Broker {
   private readonly subscriptions: Subscription[] = [];
@@ -55,12 +55,17 @@ export class InMemoryBroker implements Broker {
     this.retry = { ...DEFAULT_RETRY, ...retry };
   }
 
+  async subscribe(consumer: string, types: readonly EventType[], handler: EventHandler): Promise<void> {
+    this.subscriptions.push({ consumer, types: new Set(types), handler });
+    this.logger.info("consumer subscribed", { consumer, types: [...types] });
+  }
+
   async publish(event: DomainEvent): Promise<void> {
     // Round-trip through the schema so a producer bug surfaces here, at the
-    // boundary, rather than inside an unrelated consumer later.
+    // boundary, instead of inside an unrelated consumer later.
     const validated = parseDomainEvent(JSON.parse(JSON.stringify(event)));
-
     const targets = this.subscriptions.filter((s) => s.types.has(validated.type));
+
     this.logger.info("event published", {
       eventId: validated.id,
       eventType: validated.type,
@@ -68,57 +73,52 @@ export class InMemoryBroker implements Broker {
       consumers: targets.length,
     });
 
-    for (const subscription of targets) {
-      // Deliberately not awaited: publishing must not block on consumers.
-      // Tracked in `inflight` so `drain()` can await quiescence in tests.
-      const task = this.deliver(subscription, validated).finally(() => {
-        this.inflight.delete(task);
-      });
-      this.inflight.add(task);
+    // Not awaited: publishing must not block on consumers. Tracked so that
+    // `drain()` can wait for quiescence in tests.
+    for (const target of targets) {
+      const delivery = this.deliver(target, validated);
+      this.inflight.add(delivery);
+      void delivery.finally(() => this.inflight.delete(delivery));
     }
   }
 
-  async subscribe(consumer: string, types: readonly EventType[], handler: EventHandler): Promise<void> {
-    this.subscriptions.push({ consumer, types: new Set(types), handler });
-    this.logger.info("consumer subscribed", { consumer, types: [...types] });
-  }
-
+  /** Deliver to one consumer, retrying with backoff before dead-lettering. */
   private async deliver(subscription: Subscription, event: DomainEvent): Promise<void> {
     for (let attempt = 1; attempt <= this.retry.maxAttempts; attempt++) {
       try {
         await subscription.handler(event);
         return;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const isLastAttempt = attempt === this.retry.maxAttempts;
+        const context = {
+          consumer: subscription.consumer,
+          eventId: event.id,
+          eventType: event.type,
+          correlationId: event.correlationId,
+          attempt,
+          error: errorMessage(error),
+        };
 
-        if (attempt === this.retry.maxAttempts) {
-          // Give up and park it. A poison message must never block the stream
-          // for every other order — see docs/failure-modes.md.
-          this.deadLetters.push({ event, consumer: subscription.consumer, error: message, attempts: attempt });
-          this.logger.error("dead-lettered after exhausting retries", {
+        if (isLastAttempt) {
+          // Park it. A poison message must never block the stream for every
+          // other order.
+          this.deadLetters.push({
+            event,
             consumer: subscription.consumer,
-            eventId: event.id,
-            eventType: event.type,
-            correlationId: event.correlationId,
+            error: errorMessage(error),
             attempts: attempt,
-            error: message,
           });
+          this.logger.error("dead-lettered after exhausting retries", context);
           return;
         }
 
-        this.logger.warn("handler failed, retrying", {
-          consumer: subscription.consumer,
-          eventId: event.id,
-          correlationId: event.correlationId,
-          attempt,
-          error: message,
-        });
+        this.logger.warn("handler failed, retrying", context);
         await sleep(this.retry.baseDelayMs * 2 ** (attempt - 1));
       }
     }
   }
 
-  /** Await delivery of everything published so far. Test affordance, not production API. */
+  /** Wait for everything published so far to finish. Test affordance. */
   async drain(): Promise<void> {
     while (this.inflight.size > 0) {
       await Promise.all([...this.inflight]);
