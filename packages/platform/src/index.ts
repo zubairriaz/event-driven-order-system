@@ -12,3 +12,4 @@ export {
   idempotent,
   type ProcessedEventStore,
 } from "./idempotency.js";
+export { type TransactionalRepository } from "./repository.js";

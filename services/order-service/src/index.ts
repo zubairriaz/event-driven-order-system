@@ -3,7 +3,7 @@ import { idempotent, type Broker, type Logger, type ProcessedEventStore } from "
 import type { Order, OrderRepository } from "./repository.js";
 
 export { InMemoryOrderRepository } from "./repository.js";
-export type { Order, OrderRepository, OrderStatus, OrderTransaction } from "./repository.js";
+export type { Order, OrderRepository, OrderStatus } from "./repository.js";
 
 const CONSUMER = "order-service";
 
@@ -44,26 +44,22 @@ export class OrderService {
     const orderId = crypto.randomUUID();
     const correlationId = command.correlationId ?? crypto.randomUUID();
 
-    return this.deps.repository.transact(async (tx) => {
-      const order: Order = {
-        id: orderId,
-        customerId: command.customerId,
-        lines: command.lines,
-        status: "pending",
-      };
+    const order: Order = {
+      id: orderId,
+      customerId: command.customerId,
+      lines: command.lines,
+      status: "pending",
+    };
 
-      tx.save(order);
-      tx.emit(
-        createEvent({
-          type: "order.placed",
-          correlationId,
-          payload: { orderId, customerId: command.customerId, lines: command.lines },
-        }),
-      );
-
-      this.deps.logger.info("order placed", { orderId, correlationId });
-      return order;
+    const event = createEvent({
+      type: "order.placed",
+      correlationId,
+      payload: { orderId, customerId: command.customerId, lines: command.lines },
     });
+
+    await this.deps.repository.transact(order, event);
+    this.deps.logger.info("order placed", { orderId, correlationId });
+    return order;
   }
 
   private async handle(event: DomainEvent): Promise<void> {
@@ -91,31 +87,32 @@ export class OrderService {
     status: "confirmed" | "cancelled",
     reason?: string,
   ): Promise<void> {
-    await this.deps.repository.transact(async (tx) => {
-      const order = tx.get(orderId);
-      if (!order) throw new Error(`order not found: ${orderId}`);
+    const order = await this.deps.repository.findById(orderId);
+    if (!order) throw new Error(`order not found: ${orderId}`);
 
-      if (order.status !== "pending") {
-        this.deps.logger.warn("ignoring event for order that is already settled", {
-          orderId,
-          correlationId,
-          currentStatus: order.status,
-        });
-        return;
-      }
+    if (order.status !== "pending") {
+      this.deps.logger.warn("ignoring event for order that is already settled", {
+        orderId,
+        correlationId,
+        currentStatus: order.status,
+      });
+      return;
+    }
 
-      tx.save(reason ? { ...order, status, cancellationReason: reason } : { ...order, status });
-      tx.emit(
-        status === "confirmed"
-          ? createEvent({ type: "order.confirmed", correlationId, payload: { orderId } })
-          : createEvent({
-              type: "order.cancelled",
-              correlationId,
-              payload: { orderId, reason: reason ?? "unspecified" },
-            }),
-      );
+    const settled: Order = reason
+      ? { ...order, status, cancellationReason: reason }
+      : { ...order, status };
 
-      this.deps.logger.info(`order ${status}`, { orderId, correlationId, reason });
-    });
+    const event =
+      status === "confirmed"
+        ? createEvent({ type: "order.confirmed", correlationId, payload: { orderId } })
+        : createEvent({
+            type: "order.cancelled",
+            correlationId,
+            payload: { orderId, reason: reason ?? "unspecified" },
+          });
+
+    await this.deps.repository.transact(settled, event);
+    this.deps.logger.info(`order ${status}`, { orderId, correlationId, reason });
   }
 }
